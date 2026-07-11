@@ -92,27 +92,30 @@ class TutuStreamUpscaleVideo:
 
     @staticmethod
     def _nvenc_available(ffmpeg):
-        probe = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=size=64x64:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "h264_nvenc",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            timeout=20,
-        )
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=64x64:rate=1",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "h264_nvenc",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
         return probe.returncode == 0
 
     @staticmethod
@@ -139,7 +142,7 @@ class TutuStreamUpscaleVideo:
     ):
         source = frame.unsqueeze(0).movedim(-1, -3).to(device)
         source = self._circular_pad_width(source, seam_padding)
-        scale = int(upscale_model.scale)
+        scale = float(upscale_model.scale)
         tile = tile_size
 
         while True:
@@ -162,8 +165,9 @@ class TutuStreamUpscaleVideo:
                     raise
 
         if seam_padding > 0:
-            crop = min(seam_padding, frame.shape[1] // 4) * scale
-            result = result[..., crop:-crop]
+            crop = round(min(seam_padding, frame.shape[1] // 4) * scale)
+            if crop > 0:
+                result = result[..., crop:-crop]
 
         if result.shape[-1] != target_width or result.shape[-2] != target_height:
             result = F.interpolate(
@@ -200,6 +204,18 @@ class TutuStreamUpscaleVideo:
             raise ValueError("At least one image frame is required")
         if target_width % 2 or target_height % 2:
             raise ValueError("H.264 output dimensions must be even")
+        if tile_overlap >= tile_size:
+            raise ValueError("Tile overlap must be smaller than tile size")
+        waveform = None
+        if audio is not None:
+            waveform = audio.get("waveform") if isinstance(audio, dict) else None
+            sample_rate = audio.get("sample_rate") if isinstance(audio, dict) else None
+            if not isinstance(waveform, torch.Tensor) or waveform.ndim != 3:
+                raise ValueError("Audio waveform must have shape [batch, channels, samples]")
+            if waveform.shape[0] != 1:
+                raise ValueError("Audio input must contain exactly one batch item")
+            if not isinstance(sample_rate, int) or sample_rate <= 0:
+                raise ValueError("Audio sample_rate must be a positive integer")
 
         full_folder, subfolder, stem = self._next_output_path(filename_prefix)
         silent_path = os.path.join(full_folder, f"{stem}.mp4")
@@ -276,10 +292,12 @@ class TutuStreamUpscaleVideo:
             overlap=tile_overlap,
         )
         pbar = comfy.utils.ProgressBar(len(images) * steps_per_frame)
-        upscale_model.to(device)
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-
+        process = None
         try:
+            upscale_model.to(device)
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stderr=subprocess.PIPE
+            )
             for index, frame in enumerate(images):
                 output = self._upscale_frame(
                     frame,
@@ -302,23 +320,42 @@ class TutuStreamUpscaleVideo:
             return_code = process.wait()
             if return_code != 0:
                 raise RuntimeError(stderr.decode("utf-8", errors="replace"))
-        except Exception:
-            if process.poll() is None:
-                process.kill()
-            if os.path.exists(silent_path):
-                os.remove(silent_path)
+        except Exception as exc:
+            error_detail = b""
+            if process is not None:
+                if process.stdin is not None and not process.stdin.closed:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+                if process.poll() is None:
+                    process.kill()
+                if process.stderr is not None:
+                    try:
+                        error_detail = process.stderr.read()
+                    except OSError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            for partial_path in (silent_path, preview_path):
+                if os.path.exists(partial_path):
+                    os.remove(partial_path)
+            if isinstance(exc, (BrokenPipeError, OSError)) and error_detail:
+                raise RuntimeError(
+                    error_detail.decode("utf-8", errors="replace")
+                ) from exc
             raise
         finally:
+            if process is not None:
+                for pipe in (process.stdin, process.stderr):
+                    if pipe is not None and not pipe.closed:
+                        pipe.close()
             upscale_model.to("cpu")
             gc.collect()
             model_management.soft_empty_cache()
-
-        waveform = None
-        if audio is not None:
-            try:
-                waveform = audio["waveform"]
-            except Exception:
-                waveform = None
 
         if waveform is not None:
             audio_path = os.path.join(full_folder, f"{stem}-audio.mp4")
@@ -351,9 +388,18 @@ class TutuStreamUpscaleVideo:
                 "-shortest",
                 audio_path,
             ]
-            audio_data = waveform.squeeze(0).transpose(0, 1).cpu().numpy().tobytes()
+            audio_data = (
+                waveform[0]
+                .transpose(0, 1)
+                .contiguous()
+                .to(device="cpu", dtype=torch.float32)
+                .numpy()
+                .tobytes()
+            )
             result = subprocess.run(mux_command, input=audio_data, capture_output=True)
             if result.returncode != 0:
+                if os.path.exists(audio_path):
+                    os.remove(audio_path)
                 raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
             os.remove(silent_path)
             final_path = audio_path

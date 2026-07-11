@@ -286,9 +286,13 @@ class TutuEquirectImageLongitudeRoll:
 
     def roll(self, image, degrees, in_place=True):
         width = image.shape[2]
+        if width <= 0:
+            raise ValueError("Image width must be greater than zero")
         raw_shift = width * float(degrees) / 360.0
         shift = int(math.copysign(math.floor(abs(raw_shift) + 0.5), raw_shift))
-        if in_place and shift % width:
+        if in_place:
+            if shift % width == 0:
+                return (image,)
             with torch.no_grad():
                 for frame in range(image.shape[0]):
                     image[frame : frame + 1].copy_(
