@@ -72,4 +72,3 @@ def test_source_composite_cycles_shorter_source_batches():
 
     expected = source[torch.tensor([0, 1, 0, 1, 0])]
     torch.testing.assert_close(actual, expected)
-
